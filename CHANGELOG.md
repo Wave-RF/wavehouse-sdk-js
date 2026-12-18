@@ -12,6 +12,11 @@
 - A frame that can't be read is recognized when it fails again by its position after the resume point, not by its id, since a replayed frame has none. An unreadable frame deep in a replay is now skipped the second time (`SSE_FRAME_DROPPED`), where the stream used to reconnect each time the replay reached it. The position counts the frames of its kind since the point the connection resumed from, the frame that moved the point counting first, as the server replays from the point inclusively. A drop message names a frame's id only when it has one. Fixes #67.
 - A stream that has been live and is refused with `401` on a reconnect waits one backoff, asks `auth` (or an `options.headers` function) again, and retries once; that `401` reaches the `error` callback as retryable. A second `401` in a row ends the stream as before, as does a `401` on the first connect or on a stream with no provider to ask again. WaveHouse now ends a stream when its token expires and refuses a reconnect that carries the expired token (Wave-RF/WaveHouse#1030), so a provider that returns its cached token right at the expiry no longer loses the stream. Fixes #73.
 
+### Internal
+
+- The live tests' server settings carry `auth.audience` and `auth.issuer`, which WaveHouse now requires (Wave-RF/WaveHouse#1029); empty skips both checks. Fixes #72.
+- New live tests: a repeated dedupe id is accepted and written once; a stream resumes from the server's resume point after a replay; and a stream whose token expires asks for a token once more when the reconnect is refused.
+
 ## [0.3.0] - 2026-11-17
 
 ### Added

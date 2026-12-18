@@ -1,6 +1,7 @@
 import { describe, expect, inject, it } from "vitest";
-import { createClient } from "../src/index.js";
+import { createClient, type StreamEvent, type WaveHouseError } from "../src/index.js";
 import { collect, eventRow, eventually, newClient, uniqueName } from "./helpers.js";
+import { mintToken } from "./token.js";
 
 const wh = newClient();
 
@@ -294,4 +295,111 @@ describe("stream", () => {
       stream.close();
     }
   });
+
+  it("resumes from the server's resume point, so a reconnect does not repeat the replay", async () => {
+    const name = uniqueName("resume");
+    const since = new Date(Date.now() - 5_000).toISOString();
+    const seeded = await wh.from("e2e_events").insert(eventRow(name, 1));
+    expect(seeded.error).toBeNull();
+    // Written, so the replay sends it from the history.
+    await rowsNamed(name, 1);
+
+    // Ends the first connection right after the server's resume point, a
+    // frame that is an id line alone, which it sends once the replay is whole.
+    const requests: Array<{ url: URL; headers: Headers }> = [];
+    let resumeId: string | undefined;
+    const token = inject("adminToken");
+    const dropping = createClient({
+      baseURL: inject("serverUrl"),
+      auth: () => token,
+      options: {
+        fetch: async (url, init) => {
+          const res = await fetch(url, init);
+          if (!url.includes("/v1/stream")) return res;
+          requests.push({ url: new URL(url), headers: new Headers(init?.headers) });
+          if (requests.length > 1 || !res.body) return res;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let text = "";
+          const body = new ReadableStream<Uint8Array>({
+            async pull(ctrl) {
+              const { done, value } = await reader.read();
+              if (done) return ctrl.close();
+              ctrl.enqueue(value);
+              text += decoder.decode(value, { stream: true });
+              const m = /(?:^|\n\n)id: ([^\n]+)\n\n/.exec(text);
+              if (m) {
+                resumeId = m[1];
+                reader.cancel().catch(() => {});
+                ctrl.close();
+              }
+            },
+          });
+          return new Response(body, { status: res.status, headers: res.headers });
+        },
+      },
+    });
+
+    const stream = dropping
+      .from("e2e_events")
+      .selectAll()
+      .where("name", "=", name)
+      .stream({ since });
+    const events: StreamEvent[] = [];
+    stream.subscribe({ next: (e) => events.push(e) });
+    try {
+      await eventually(async () => expect(requests).toHaveLength(2));
+      expect(requests[0].url.searchParams.get("since")).toBe(since);
+      expect(resumeId).toBeTruthy();
+      expect(requests[1].headers.get("last-event-id")).toBe(resumeId);
+      expect(requests[1].url.searchParams.get("since")).toBeNull();
+
+      await eventually(async () => expect(stream.status).toBe("live"));
+      const res = await wh.from("e2e_events").insert(eventRow(name, 2));
+      expect(res.error).toBeNull();
+      // The first row once: the reconnect resumed past the replay that sent it.
+      await eventually(async () =>
+        expect(events.map((e) => (e.data as Row).value).sort()).toEqual([1, 2]),
+      );
+    } finally {
+      stream.close();
+    }
+  });
+
+  // Needs the stack's own secret to mint a short-lived token.
+  it.skipIf(!!process.env.WAVEHOUSE_URL)(
+    "asks for a token once more when a reconnect after the token's expiry is refused",
+    async () => {
+      // Returned twice, as a cache would at the expiry: once to open the
+      // stream, and again for the reconnect after the server ends it.
+      const short = mintToken("admin", 3);
+      const fresh = mintToken("admin", 3600);
+      let calls = 0;
+      const client = createClient({
+        baseURL: inject("serverUrl"),
+        auth: () => (++calls <= 2 ? short : fresh),
+      });
+      const name = uniqueName("expiry");
+      const stream = client.from("e2e_events").selectAll().where("name", "=", name).stream();
+      const events: StreamEvent[] = [];
+      const errors: WaveHouseError[] = [];
+      stream.subscribe({ next: (e) => events.push(e), error: (e) => errors.push(e) });
+      try {
+        await stream.connected();
+        await eventually(async () => {
+          expect(calls).toBeGreaterThanOrEqual(3);
+          expect(stream.status).toBe("live");
+        }, 20_000);
+        expect(errors.filter((e) => e.status === 401)).toMatchObject([
+          { message: "token expired", retryable: true },
+        ]);
+
+        const res = await wh.from("e2e_events").insert(eventRow(name, 1));
+        expect(res.error).toBeNull();
+        await eventually(async () => expect(events).toHaveLength(1));
+      } finally {
+        stream.close();
+      }
+    },
+  );
 });
