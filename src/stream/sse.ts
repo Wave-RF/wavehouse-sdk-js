@@ -10,6 +10,7 @@ import type {
 } from "../types.js";
 import { resolveURL } from "../url.js";
 import type { StreamTransport } from "./controller.js";
+import { IdOnlyFrames } from "./id-only.js";
 
 export interface SSEOptions {
   baseURL: string;
@@ -144,7 +145,10 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
   private _started = false;
   private _counted = false;
   /**
-   * Most recent non-empty event id, sent as `Last-Event-ID` on reconnect.
+   * Most recent non-empty event id, sent as `Last-Event-ID` on reconnect: a
+   * delivered event's, or the resume point the server sends in a frame of its
+   * own (an `id:` line with no data) as a stream opens and after a replay.
+   * A replayed event carries no id, so a replay never moves it.
    *
    * Deliberately ignores empty ids. The server emits a blank `id:` line for
    * passthrough payloads, and per the SSE spec an empty `id` field *clears* the
@@ -174,13 +178,18 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
    */
   private _columns: string[] | null = null;
   /**
-   * The frame that last broke a connection, kept so the connection that follows
-   * can tell a transient failure from a persistent one: the same frame failing
-   * again after a resume from `resumeId` is skipped (see `_pump`). Cleared once
-   * a frame of its kind is delivered or skipped.
+   * The frame that last broke a connection, kept so a later connection can
+   * tell a transient failure from a persistent one: a frame of the same kind
+   * failing at the same position after a resume from the same point is the
+   * same frame, and is skipped (see `_pump`). Cleared once the frame at that
+   * position reads, or is skipped, or the resume point moves.
    */
-  private _suspect: { kind: "data" | "schema"; id: string; resumeId: string | null } | null = null;
-  /** Frames seen on this connection, per kind; 0 means "the first one after resuming". */
+  private _suspect: { kind: "data" | "schema"; at: number; from: string | null } | null = null;
+  /**
+   * Frames of each kind since the resume point: on this connection, or since
+   * a frame on it moved the point. The frame that moved it counts as the
+   * first, because the server replays from the point inclusively.
+   */
   private _seq = { data: 0, schema: 0 };
   /** A schema frame was skipped on this connection, so its rows cannot be read. */
   private _schemaSkipped = false;
@@ -618,13 +627,20 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
     const parser = createParser({
       onEvent: (msg) => {
         if (broken) return;
+        // An empty data line delivers nothing either; its id is a resume point.
         if (!msg.data) {
-          if (msg.id) this._lastEventId = msg.id;
+          if (msg.id) this._moveTo(msg.id);
           return;
         }
         const kind = msg.event === "schema" ? "schema" : "data";
         const id = msg.id ?? "";
-        const seq = this._seq[kind]++;
+        // Where the frame sits after the point this connection resumed from. A
+        // reconnect from the same point is sent the same replay, in the same
+        // order, so the position names a replayed frame, which has no id.
+        const at = this._seq[kind]++;
+        const from = this._resumeFrom();
+        const s = this._suspect;
+        const same = s?.kind === kind && s.at === at && s.from === from;
         // The server announces the column list before the rows that use it,
         // and again whenever it changes mid-stream.
         const problem =
@@ -634,35 +650,30 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
               ? "The column announcement for these rows was skipped"
               : this._dispatch(msg.data);
         if (problem === undefined) {
+          if (same) this._suspect = null;
+          if (kind === "schema") this._schemaSkipped = false;
           // Only after delivery: a frame that was refused must not move the
           // resume point past itself, or the reconnect would skip it.
-          if (id) this._lastEventId = id;
-          if (this._suspect?.kind === kind) this._suspect = null;
-          if (kind === "schema") this._schemaSkipped = false;
+          this._moveTo(id, kind);
           return;
         }
         // The same frame failing again after a resume from where it first
         // failed is the frame, not the connection: skip it, say so once, and
-        // carry on from past it. Either its id matches, or it is the first
-        // frame of its kind on a connection resumed from the same point.
-        const s = this._suspect;
-        const again =
-          s?.kind === kind &&
-          ((id !== "" && id === s.id) || (seq === 0 && s.resumeId === this._lastEventId));
-        if (again || this._schemaSkipped) {
+        // carry on from past it.
+        if (same || this._schemaSkipped) {
           this._suspect = null;
           if (kind === "schema") this._schemaSkipped = true;
-          if (id) this._lastEventId = id;
           this._emitError({
             status: 0,
             code: "SSE_FRAME_DROPPED",
             message: `Skipped a ${kind} frame${id ? ` (id ${id})` : ""}: ${problem}`,
             retryable: false,
           });
+          this._moveTo(id, kind);
           return;
         }
         broken = true;
-        this._suspect = { kind, id, resumeId: this._lastEventId };
+        this._suspect = { kind, at, from };
         this._emitError({
           status: 0,
           code: "SSE_PROTOCOL_ERROR",
@@ -687,12 +698,24 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
 
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    const idOnly = new IdOnlyFrames();
 
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) return false;
-        parser.feed(decoder.decode(value, { stream: true }));
+        const text = decoder.decode(value, { stream: true });
+        // The parser drops a frame with an id and no data, so it is fed up to
+        // the end of each one and the id taken there, after the events before
+        // it and before the ones after it.
+        let fed = 0;
+        for (const { id, end } of idOnly.scan(text)) {
+          parser.feed(text.slice(fed, end));
+          fed = end;
+          if (overflowed || broken) return true;
+          this._moveTo(id);
+        }
+        if (fed < text.length) parser.feed(text.slice(fed));
         // End the connection on the overflow we just reported, instead of
         // feeding a terminated parser and re-reporting it as a read failure.
         // A protocol error ends it too, to be reopened from the last delivered id.
@@ -712,6 +735,23 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
         // Already torn down — nothing left to release.
       });
     }
+  }
+
+  /** The point a reconnect resumes from: the last event id, else `since`. */
+  private _resumeFrom(): string | null {
+    return this._lastEventId ?? (this._opts.since || this._resumeSince);
+  }
+
+  /**
+   * Move the resume point to `id`, and count positions from it. A frame of
+   * `kind` that moved it counts as the first: a reconnect is sent it again.
+   */
+  private _moveTo(id: string, kind?: "data" | "schema"): void {
+    if (!id || id === this._lastEventId) return;
+    this._lastEventId = id;
+    this._seq = { data: 0, schema: 0 };
+    if (kind) this._seq[kind] = 1;
+    this._suspect = null;
   }
 
   /**

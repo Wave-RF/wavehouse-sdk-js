@@ -6,6 +6,11 @@
 
 - Removed `duplicate` from `InsertResult` and `InsertRecordResult`, and `duplicates` from `InsertResult`. WaveHouse now checks dedupe ids after it answers an insert (Wave-RF/WaveHouse#968), so it no longer reports duplicates: a repeated id is accepted with `ok: true`, counts under `succeeded`, and is dropped before it is written. A caller that branched on `duplicate` should treat the repeat as accepted. Fixes #71.
 
+### Changed
+
+- A stream takes the server's resume point: the id of a frame that has an `id:` line and no data, which WaveHouse sends as a stream opens with no point of its own and after a replay it sent whole (Wave-RF/WaveHouse#1011). The frame delivers no event, and the next reconnect sends its id as `Last-Event-ID`, so a stream that has delivered no live event since a replay is no longer sent that replay again. `eventsource-parser` 3 drops a frame without data, so the transport finds where frames end alongside it and feeds it one stretch at a time, which keeps the id in its place among the events; the dependency is unchanged. Part of #67.
+- A frame that can't be read is recognized when it fails again by its position after the resume point, not by its id, since a replayed frame has none. An unreadable frame deep in a replay is now skipped the second time (`SSE_FRAME_DROPPED`), where the stream used to reconnect each time the replay reached it. The position counts the frames of its kind since the point the connection resumed from, the frame that moved the point counting first, as the server replays from the point inclusively. A drop message names a frame's id only when it has one. Fixes #67.
+
 ## [0.3.0] - 2026-11-17
 
 ### Added
