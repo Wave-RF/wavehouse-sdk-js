@@ -45,7 +45,7 @@ interface Seen {
 
 function answer(path: string, search: URLSearchParams): string {
   if (path === "/version") return '{"version":"1","git_commit":"","build_time":"","go_version":""}';
-  if (path === "/v1/ingest") return '{"total":0,"succeeded":0,"failed":0,"duplicates":0}';
+  if (path === "/v1/ingest") return '{"total":0,"succeeded":0,"failed":0}';
   if (path === "/v1/ops/settings/reload") return '{"adopted":true}';
   if (path === "/v1/ops/schema" && search.has("table")) return '{"name":"events","columns":[]}';
   if (path === "/v1/ops/dlq/stats") return '{"tables":{},"total":0}';
