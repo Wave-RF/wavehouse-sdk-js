@@ -178,7 +178,13 @@ export class TableRef<Row = Record<string, unknown>> {
       succeeded: r.succeeded,
       failed: r.failed,
     };
-    if (r.results && r.results.length > 0) result.results = r.results;
+    // Rebuilt rather than passed on: an older server marks an accepted record
+    // `{index, duplicate: true}`, with neither `ok` nor `error`.
+    if (r.results && r.results.length > 0) {
+      result.results = r.results.map(({ index, error }) =>
+        typeof error === "string" ? { index, error } : { index, ok: true },
+      );
+    }
     return ok(result);
   }
 

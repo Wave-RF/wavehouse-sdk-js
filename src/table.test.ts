@@ -228,6 +228,33 @@ describe("TableRef", () => {
     expect(result.data).toEqual({ ok: true, total: 2, succeeded: 1, failed: 0 });
   });
 
+  it("insert() array reports an older server's duplicate record as ok", async () => {
+    fetchSpy.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          total: 3,
+          succeeded: 1,
+          failed: 1,
+          duplicates: 1,
+          results: [
+            { index: 1, ok: true },
+            { index: 2, duplicate: true },
+            { index: 3, error: "validation failed" },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const result = await table().insert([{ page: "/a" }, { page: "/a" }, { bad: 1 } as never]);
+
+    expect(result.data?.results).toEqual([
+      { index: 1, ok: true },
+      { index: 2, ok: true },
+      { index: 3, error: "validation failed" },
+    ]);
+  });
+
   // --- schema ---
 
   it("schema() sends GET to /v1/ops/schema?table={table}", async () => {
