@@ -601,7 +601,13 @@ describe("SSETransport frames that cannot be decoded", () => {
     vi.useFakeTimers();
   });
 
-  /** Two connections; `badFrame` is pushed on the first after a delivered row `t1`. */
+  /** A live row: the server sends its time as its id. */
+  const live = (id: string, page: string) =>
+    frame(id, { table_name: "clicks", received_timestamp: id, row: [page] });
+  /** The server's resume point: an `id:` line alone. */
+  const point = (id: string) => `id: ${id}\n\n`;
+
+  /** Three connections; the first has delivered a live row `t1`. */
   async function setup() {
     const f = makeFetch();
     const first = streamingResponse();
@@ -616,7 +622,9 @@ describe("SSETransport frames that cannot be decoded", () => {
     const seen = collect(t);
     t.connect();
     await vi.waitFor(() => expect(seen.statuses).toContain("live"));
-    first.push(rowFrames("t1", "t1", { page: "/a" }));
+    // As the server opens a stream with no point: the columns, the resume
+    // point, then live rows.
+    first.push(schemaFrame(["page"]) + point("opened") + live("t1", "/a"));
     await vi.waitFor(() => expect(seen.events).toHaveLength(1));
     return { f, t, seen, first, second, third };
   }
@@ -647,7 +655,7 @@ describe("SSETransport frames that cannot be decoded", () => {
     `data: ${JSON.stringify({ table_name: "clicks", received_timestamp: ts, row: [page] })}\n\n`;
   const bad = "data: {bad\n\n";
 
-  it("skips a frame that fails again at the same place in the replay, with one drop error, and goes on", async () => {
+  it("skips a bad live frame after one reconnect, when the replay sends it back without its id after the last good row", async () => {
     const { f, t, seen, first, second } = await setup();
     first.push("id: t2\ndata: {not json secret-payload\n\n");
     await vi.waitFor(() => expect(seen.errors).toHaveLength(1));
@@ -736,6 +744,105 @@ describe("SSETransport frames that cannot be decoded", () => {
     await vi.waitFor(() => expect(seen.events).toHaveLength(6));
     expect(seen.events.at(-1)?.data).toEqual({ page: "/c" });
     expect(seen.errors).toHaveLength(2);
+    t.disconnect();
+  });
+
+  describe("two unreadable frames in one replay", () => {
+    const SINCE = "2026-08-01T00:00:00Z";
+    const notArray = `data: ${JSON.stringify({ table_name: "clicks", received_timestamp: "t1", row: "x" })}\n\n`;
+    /** What the server replays from SINCE: neither bad frame carries an id. */
+    const replay = schemaFrame(["page"]) + replayed("/a") + bad + replayed("/b") + notArray;
+
+    /** Three connections from SINCE: each bad frame breaks one, and is skipped on the next. */
+    async function pastBoth() {
+      const f = makeFetch();
+      const conns = [streamingResponse(), streamingResponse(), streamingResponse()];
+      for (const c of conns) f.queue.push(() => c.res);
+      const t = new SSETransport({ baseURL: BASE, table: "clicks", since: SINCE, fetch: f.impl });
+      const seen = collect(t);
+      t.connect();
+      await vi.waitFor(() => expect(f.attempts).toHaveLength(1));
+      conns[0].push(replay);
+      await vi.waitFor(() => expect(seen.errors).toHaveLength(1));
+      await reconnect(f, 2);
+      conns[1].push(replay);
+      await vi.waitFor(() => expect(seen.errors).toHaveLength(3));
+      await reconnect(f, 3);
+      conns[2].push(replay);
+      await vi.waitFor(() => expect(seen.errors).toHaveLength(4));
+      return { f, t, seen, third: conns[2] };
+    }
+
+    /** Each bad frame broke one connection and was reported dropped once. */
+    const once = (errors: WaveHouseError[]) => {
+      expect(errors.map((e) => e.code)).toEqual([
+        "SSE_PROTOCOL_ERROR",
+        "SSE_FRAME_DROPPED",
+        "SSE_PROTOCOL_ERROR",
+        "SSE_FRAME_DROPPED",
+      ]);
+      expect(errors[1].message).toContain("not valid JSON");
+      expect(errors[3].message).toContain("row is not an array");
+    };
+
+    it("gets past both in two reconnects, reporting each dropped once, and delivers the live row", async () => {
+      const { f, t, seen, third } = await pastBoth();
+      third.push(point("opened") + live("t9", "/live"));
+      await vi.waitFor(() => expect(seen.events.at(-1)?.data).toEqual({ page: "/live" }));
+      expect(f.attempts).toHaveLength(3);
+      once(seen.errors);
+      t.disconnect();
+    });
+
+    it("skips both on sight on a further reconnect from the same point, with no reconnect or report", async () => {
+      const { f, t, seen, third } = await pastBoth();
+      // Dropped before the resume point, so the next connection resumes from SINCE again.
+      third.close();
+      const fourth = streamingResponse();
+      f.queue.push(() => fourth.res);
+      await reconnect(f, 4, 4000);
+      expect(new URL(f.attempts[3].url).searchParams.get("since")).toBe(SINCE);
+      fourth.push(replay + point("opened") + live("t9", "/live"));
+      await vi.waitFor(() => expect(seen.events.at(-1)?.data).toEqual({ page: "/live" }));
+      expect(f.attempts).toHaveLength(4);
+      once(seen.errors);
+      t.disconnect();
+    });
+  });
+
+  it("knows a skipped frame whose own id moved the point as bad at the first place of its kind", async () => {
+    const f = makeFetch();
+    const conns = [streamingResponse(), streamingResponse(), streamingResponse()];
+    for (const c of conns) f.queue.push(() => c.res);
+    const t = new SSETransport({ baseURL: BASE, table: "clicks", fetch: f.impl });
+    const seen = collect(t);
+    t.connect();
+    await vi.waitFor(() => expect(f.attempts).toHaveLength(1));
+    const badSchema = 'event: schema\ndata: {"columns":["a","a"]}\n\n';
+    conns[0].push(badSchema);
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(1));
+
+    await reconnect(f, 2);
+    // The announcement is skipped, so the live row after it cannot be read, and
+    // its id moves the point past it.
+    conns[1].push(badSchema + point("opened") + live("t3", "/x"));
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(3));
+    conns[1].close();
+
+    await reconnect(f, 3);
+    expect(headersOf(f.attempts[2])["Last-Event-ID"]).toBe("t3");
+    // The replay from t3 is inclusive: the dropped row comes back first, without its id.
+    conns[2].push(
+      schemaFrame(["page"]) + replayed("/x", "t3") + point("opened2") + live("t4", "/y"),
+    );
+    await vi.waitFor(() => expect(seen.events).toHaveLength(1));
+    expect(seen.events[0].data).toEqual({ page: "/y" });
+    expect(seen.errors.map((e) => e.code)).toEqual([
+      "SSE_PROTOCOL_ERROR",
+      "SSE_FRAME_DROPPED",
+      "SSE_FRAME_DROPPED",
+    ]);
+    expect(f.attempts).toHaveLength(3);
     t.disconnect();
   });
 

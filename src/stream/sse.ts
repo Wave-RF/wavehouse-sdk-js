@@ -186,13 +186,20 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
    */
   private _columns: string[] | null = null;
   /**
-   * The frame that last broke a connection, kept so a later connection can
-   * tell a transient failure from a persistent one: a frame of the same kind
-   * failing at the same position after a resume from the same point is the
-   * same frame, and is skipped (see `_pump`). Cleared once the frame at that
-   * position reads, or is skipped, or the resume point moves.
+   * The place (kind and position, see `_seq`) of the frame that last broke a
+   * connection, kept so a later connection can tell a transient failure from a
+   * persistent one: a frame failing there again after a resume from the same
+   * point is the same frame, and is skipped (see `_pump`). Cleared once the
+   * frame there reads, or is skipped, or the resume point moves.
    */
-  private _suspect: { kind: "data" | "schema"; at: number; from: string | null } | null = null;
+  private _suspect: string | null = null;
+  /**
+   * Places whose frame was skipped since the resume point last moved. A
+   * reconnect from the same point is sent the same replay, so a frame met at
+   * one of them is skipped on sight, without another reconnect or report: one
+   * slot would forget the first of two bad frames while it learned the second.
+   */
+  private _bad = new Set<string>();
   /**
    * Frames of each kind since the resume point: on this connection, or since
    * a frame on it moved the point. The frame that moved it counts as the
@@ -653,10 +660,17 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
         // Where the frame sits after the point this connection resumed from. A
         // reconnect from the same point is sent the same replay, in the same
         // order, so the position names a replayed frame, which has no id.
-        const at = this._seq[kind]++;
-        const from = this._resumeFrom();
-        const s = this._suspect;
-        const same = s?.kind === kind && s.at === at && s.from === from;
+        const place = `${kind}:${this._seq[kind]++}`;
+        if (this._bad.has(place)) {
+          // Reported when it was first skipped.
+          if (kind === "schema") {
+            this._columns = null;
+            this._schemaSkipped = true;
+          }
+          this._skipTo(id, kind);
+          return;
+        }
+        const same = this._suspect === place;
         // The server announces the column list before the rows that use it,
         // and again whenever it changes mid-stream.
         const problem =
@@ -677,19 +691,20 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
         // failed is the frame, not the connection: skip it, say so once, and
         // carry on from past it.
         if (same || this._schemaSkipped) {
-          this._suspect = null;
+          if (same) this._suspect = null;
           if (kind === "schema") this._schemaSkipped = true;
+          this._bad.add(place);
           this._emitError({
             status: 0,
             code: "SSE_FRAME_DROPPED",
             message: `Skipped a ${kind} frame${id ? ` (id ${id})` : ""}: ${problem}`,
             retryable: false,
           });
-          this._moveTo(id, kind);
+          this._skipTo(id, kind);
           return;
         }
         broken = true;
-        this._suspect = { kind, at, from };
+        this._suspect = place;
         this._emitError({
           status: 0,
           code: "SSE_PROTOCOL_ERROR",
@@ -758,21 +773,28 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
     return typeof this._opts.auth === "function" || typeof this._opts.headers === "function";
   }
 
-  /** The point a reconnect resumes from: the last event id, else `since`. */
-  private _resumeFrom(): string | null {
-    return this._lastEventId ?? (this._opts.since || this._resumeSince);
-  }
-
   /**
-   * Move the resume point to `id`, and count positions from it. A frame of
-   * `kind` that moved it counts as the first: a reconnect is sent it again.
+   * Move the resume point to `id`, and count positions from it, forgetting the
+   * places learned under the old point. A frame of `kind` that moved it counts
+   * as the first: a reconnect is sent it again. Reports whether it moved.
    */
-  private _moveTo(id: string, kind?: "data" | "schema"): void {
-    if (!id || id === this._lastEventId) return;
+  private _moveTo(id: string, kind?: "data" | "schema"): boolean {
+    if (!id || id === this._lastEventId) return false;
     this._lastEventId = id;
     this._seq = { data: 0, schema: 0 };
     if (kind) this._seq[kind] = 1;
     this._suspect = null;
+    this._bad.clear();
+    return true;
+  }
+
+  /**
+   * Move past a skipped frame of `kind`. When its own id moves the point, the
+   * replay from there sends it again first, without the id, so it is known bad
+   * at the first place of its kind.
+   */
+  private _skipTo(id: string, kind: "data" | "schema"): void {
+    if (this._moveTo(id, kind)) this._bad.add(`${kind}:0`);
   }
 
   /**
