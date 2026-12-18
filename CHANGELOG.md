@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking
+
+- Removed `duplicate` from `InsertResult` and `InsertRecordResult`, and `duplicates` from `InsertResult`. WaveHouse now checks dedupe ids after it answers an insert (Wave-RF/WaveHouse#968), so it no longer reports duplicates: a repeated id is accepted with `ok: true`, counts under `succeeded`, and is dropped before it is written. A caller that branched on `duplicate` should treat the repeat as accepted. Fixes #71.
+
 ## [0.3.0] - 2026-11-17
 
 ### Added

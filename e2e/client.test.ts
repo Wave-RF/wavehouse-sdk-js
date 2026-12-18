@@ -72,21 +72,30 @@ describe("insert", () => {
       .from("e2e_events")
       .insert([eventRow(name, 1), eventRow(name, 2), eventRow(name, 3)]);
     expect(res.error).toBeNull();
-    expect(res.data).toMatchObject({ ok: true, total: 3, succeeded: 3, failed: 0, duplicates: 0 });
+    expect(res.data).toEqual({ ok: true, total: 3, succeeded: 3, failed: 0 });
 
     const rows = await rowsNamed(name, 3);
     expect(rows.map((r) => r.value)).toEqual([1, 2, 3]);
   });
 
-  it("flags a repeated dedupe id as a duplicate", async () => {
-    const row = eventRow(uniqueName("dup"), 1);
+  it("accepts a repeated dedupe id and writes it once", async () => {
+    const name = uniqueName("dup");
+    const row = eventRow(name, 1);
     const first = await wh.from("e2e_events").insert(row);
     expect(first.error).toBeNull();
-    expect(first.data?.duplicate).toBeFalsy();
+    expect(first.data).toEqual({ ok: true });
 
+    // The server checks the id after it answers, so the repeat is accepted too.
     const second = await wh.from("e2e_events").insert(row);
     expect(second.error).toBeNull();
-    expect(second.data?.duplicate).toBe(true);
+    expect(second.data).toEqual({ ok: true });
+
+    // A later row of the same table queues behind the repeat, so once it is
+    // written the repeat has been dropped or written too.
+    const later = await wh.from("e2e_events").insert(eventRow(name, 2));
+    expect(later.error).toBeNull();
+    const rows = await rowsNamed(name, 2);
+    expect(rows.map((r) => r.value)).toEqual([1, 2]);
   });
 });
 

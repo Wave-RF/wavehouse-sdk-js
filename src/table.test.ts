@@ -90,7 +90,7 @@ describe("TableRef", () => {
 
   it("insert() array sends a single NDJSON request", async () => {
     fetchSpy.mockResolvedValue(
-      new Response(JSON.stringify({ total: 2, succeeded: 2, failed: 0, duplicates: 0 }), {
+      new Response(JSON.stringify({ total: 2, succeeded: 2, failed: 0 }), {
         status: 200,
       }),
     );
@@ -123,7 +123,6 @@ describe("TableRef", () => {
           total: 2,
           succeeded: 1,
           failed: 1,
-          duplicates: 0,
           results: [
             { index: 1, ok: true },
             { index: 2, error: "validation failed" },
@@ -173,7 +172,7 @@ describe("TableRef", () => {
 
   it("insertNDJSON() sends a raw NDJSON string verbatim", async () => {
     fetchSpy.mockResolvedValue(
-      new Response(JSON.stringify({ total: 2, succeeded: 2, failed: 0, duplicates: 0 }), {
+      new Response(JSON.stringify({ total: 2, succeeded: 2, failed: 0 }), {
         status: 200,
       }),
     );
@@ -191,7 +190,7 @@ describe("TableRef", () => {
 
   it("insertNDJSON() reads a non-string source (Blob) before sending", async () => {
     fetchSpy.mockResolvedValue(
-      new Response(JSON.stringify({ total: 1, succeeded: 1, failed: 0, duplicates: 0 }), {
+      new Response(JSON.stringify({ total: 1, succeeded: 1, failed: 0 }), {
         status: 200,
       }),
     );
@@ -205,12 +204,28 @@ describe("TableRef", () => {
     expect(result.data?.succeeded).toBe(1);
   });
 
-  it("insert() returns duplicate info", async () => {
-    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ duplicate: true }), { status: 200 }));
+  // The server checks dedupe ids after it answers, so it reports no duplicates;
+  // a field an older server still sends is not passed on.
+  it("insert() reports a single row as ok and nothing else", async () => {
+    fetchSpy.mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, duplicate: true }), { status: 200 }),
+    );
 
     const result = await table().insert({ page: "/dup" });
 
-    expect(result.data?.duplicate).toBe(true);
+    expect(result.data).toEqual({ ok: true });
+  });
+
+  it("insert() array reports no duplicates count", async () => {
+    fetchSpy.mockResolvedValue(
+      new Response(JSON.stringify({ total: 2, succeeded: 1, failed: 0, duplicates: 1 }), {
+        status: 200,
+      }),
+    );
+
+    const result = await table().insert([{ page: "/a" }, { page: "/a" }]);
+
+    expect(result.data).toEqual({ ok: true, total: 2, succeeded: 1, failed: 0 });
   });
 
   // --- schema ---
