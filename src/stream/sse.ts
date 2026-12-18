@@ -194,10 +194,12 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
    */
   private _suspect: string | null = null;
   /**
-   * Places whose frame was skipped since the resume point last moved. A
-   * reconnect from the same point is sent the same replay, so a frame met at
-   * one of them is skipped on sight, without another reconnect or report: one
-   * slot would forget the first of two bad frames while it learned the second.
+   * Places whose frame was skipped since the resume point last moved. A frame
+   * met at one of them is read as usual, and only if that fails is it skipped,
+   * without another reconnect or report: the replay's order can change between
+   * connections, so the place says where a failure is expected, not that the
+   * frame there is bad. A set, because one slot would forget the first of two
+   * bad frames while it learned the second.
    */
   private _bad = new Set<string>();
   /**
@@ -657,19 +659,10 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
         }
         const kind = msg.event === "schema" ? "schema" : "data";
         const id = msg.id ?? "";
-        // Where the frame sits after the point this connection resumed from. A
-        // reconnect from the same point is sent the same replay, in the same
-        // order, so the position names a replayed frame, which has no id.
+        // Where the frame sits after the point this connection resumed from: a
+        // replayed frame has no id, so its position is how a later connection
+        // recognises it, as long as the replay keeps its order.
         const place = `${kind}:${this._seq[kind]++}`;
-        if (this._bad.has(place)) {
-          // Reported when it was first skipped.
-          if (kind === "schema") {
-            this._columns = null;
-            this._schemaSkipped = true;
-          }
-          this._skipTo(id, kind);
-          return;
-        }
         const same = this._suspect === place;
         // The server announces the column list before the rows that use it,
         // and again whenever it changes mid-stream.
@@ -685,6 +678,15 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
           // Only after delivery: a frame that was refused must not move the
           // resume point past itself, or the reconnect would skip it.
           this._moveTo(id, kind);
+          return;
+        }
+        // A place that was skipped before is read like any other, since the
+        // replay's order can change between connections and a good frame may now
+        // sit there; only when it fails too is it skipped, without a reconnect or
+        // a second report.
+        if (this._bad.has(place)) {
+          if (kind === "schema") this._schemaSkipped = true;
+          this._skipTo(id, kind);
           return;
         }
         // The same frame failing again after a resume from where it first

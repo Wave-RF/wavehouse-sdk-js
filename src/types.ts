@@ -400,7 +400,7 @@ export interface InsertResult {
   ok: boolean;
   /** Batch insert (array / NDJSON): number of records submitted. */
   total?: number;
-  /** Batch insert: records validated and accepted, a repeated dedupe id included. */
+  /** Batch insert: records validated and accepted, a repeated dedupe id included (an older server counts those apart from `succeeded`). */
   succeeded?: number;
   /** Batch insert: records rejected — see `results`. */
   failed?: number;

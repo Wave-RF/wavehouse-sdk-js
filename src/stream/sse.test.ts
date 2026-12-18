@@ -794,7 +794,7 @@ describe("SSETransport frames that cannot be decoded", () => {
       t.disconnect();
     });
 
-    it("skips both on sight on a further reconnect from the same point, with no reconnect or report", async () => {
+    it("skips both without a reconnect or report on a further reconnect from the same point, with no reconnect or report", async () => {
       const { f, t, seen, third } = await pastBoth();
       // Dropped before the resume point, so the next connection resumes from SINCE again.
       third.close();
@@ -810,7 +810,7 @@ describe("SSETransport frames that cannot be decoded", () => {
     });
   });
 
-  it("knows a skipped frame whose own id moved the point as bad at the first place of its kind", async () => {
+  it("knows a skipped frame whose own id moved the point as a place where a failure is expected", async () => {
     const f = makeFetch();
     const conns = [streamingResponse(), streamingResponse(), streamingResponse()];
     for (const c of conns) f.queue.push(() => c.res);
@@ -831,10 +831,9 @@ describe("SSETransport frames that cannot be decoded", () => {
 
     await reconnect(f, 3);
     expect(headersOf(f.attempts[2])["Last-Event-ID"]).toBe("t3");
-    // The replay from t3 is inclusive: the dropped row comes back first, without its id.
-    conns[2].push(
-      schemaFrame(["page"]) + replayed("/x", "t3") + point("opened2") + live("t4", "/y"),
-    );
+    // The replay from t3 is inclusive: the dropped row comes back first, without
+    // its id, and is still unreadable, so it is skipped without a reconnect or report.
+    conns[2].push(schemaFrame(["page"]) + bad + point("opened2") + live("t4", "/y"));
     await vi.waitFor(() => expect(seen.events).toHaveLength(1));
     expect(seen.events[0].data).toEqual({ page: "/y" });
     expect(seen.errors.map((e) => e.code)).toEqual([
@@ -843,6 +842,102 @@ describe("SSETransport frames that cannot be decoded", () => {
       "SSE_FRAME_DROPPED",
     ]);
     expect(f.attempts).toHaveLength(3);
+    t.disconnect();
+  });
+
+  it("reads a schema frame at a place that was bad twice, and delivers every row after it", async () => {
+    const f = makeFetch();
+    const conns = [streamingResponse(), streamingResponse(), streamingResponse()];
+    for (const c of conns) f.queue.push(() => c.res);
+    const t = new SSETransport({ baseURL: BASE, table: "clicks", fetch: f.impl });
+    const seen = collect(t);
+    t.connect();
+    await vi.waitFor(() => expect(f.attempts).toHaveLength(1));
+    const badSchema = 'event: schema\ndata: {"columns":["a","a"]}\n\n';
+    conns[0].push(badSchema);
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(1));
+    await reconnect(f, 2);
+    conns[1].push(badSchema);
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(2));
+    conns[1].close();
+    await reconnect(f, 3, 4000);
+
+    conns[2].push(schemaFrame(["page"]) + live("t2", "/a") + live("t3", "/b"));
+    await vi.waitFor(() => expect(seen.events).toHaveLength(2));
+    expect(seen.events.map((e) => e.data)).toEqual([{ page: "/a" }, { page: "/b" }]);
+    expect(seen.errors.map((e) => e.code)).toEqual(["SSE_PROTOCOL_ERROR", "SSE_FRAME_DROPPED"]);
+    t.disconnect();
+  });
+
+  it("reads a good row written ahead of two bad frames, though it lands on a place that was bad", async () => {
+    const { f, t, seen, first, second, third } = await setup();
+    const fourth = streamingResponse();
+    const fifth = streamingResponse();
+    f.queue.push(
+      () => fourth.res,
+      () => fifth.res,
+    );
+    const bad2 = 'data: {"table_name":"clicks","row":"x"}\n\n';
+    first.close();
+    await reconnect(f, 2);
+    second.push(schemaFrame(["page"]) + replayed("/a") + bad + bad2);
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(1));
+    await reconnect(f, 3, 30000);
+    third.push(schemaFrame(["page"]) + replayed("/a") + bad + bad2);
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(3));
+    await reconnect(f, 4, 30000);
+    fourth.push(schemaFrame(["page"]) + replayed("/a") + bad + bad2);
+    await vi.waitFor(() =>
+      expect(seen.errors.map((e) => e.code)).toEqual([
+        "SSE_PROTOCOL_ERROR",
+        "SSE_FRAME_DROPPED",
+        "SSE_PROTOCOL_ERROR",
+        "SSE_FRAME_DROPPED",
+      ]),
+    );
+    fourth.close();
+    await reconnect(f, 5, 30000);
+
+    // The history dropped its oldest row and a good one was written ahead of
+    // the bad frames, so it sits where the first bad frame did.
+    fifth.push(
+      schemaFrame(["page"]) +
+        replayed("/a") +
+        replayed("/new") +
+        bad +
+        point("o") +
+        live("t9", "/z"),
+    );
+    await vi.waitFor(() => expect(seen.events.at(-1)?.data).toEqual({ page: "/z" }));
+    expect(seen.events.map((e) => e.data)).toContainEqual({ page: "/new" });
+    expect(seen.errors).toHaveLength(4);
+    expect(f.attempts).toHaveLength(5);
+    t.disconnect();
+  });
+
+  it("reads a live row that lands on a place that was bad, and moves the resume point to it", async () => {
+    const { f, t, seen, first, second, third } = await setup();
+    const fourth = streamingResponse();
+    f.queue.push(() => fourth.res);
+    first.close();
+    await reconnect(f, 2);
+    second.push(schemaFrame(["page"]) + replayed("/a") + bad);
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(1));
+    await reconnect(f, 3, 30000);
+    // Skipped, then the connection fails before the point moves.
+    third.push(schemaFrame(["page"]) + replayed("/a") + bad);
+    await vi.waitFor(() => expect(seen.errors).toHaveLength(2));
+    third.close();
+    await reconnect(f, 4, 30000);
+    expect(headersOf(f.attempts[3])["Last-Event-ID"]).toBe("t1");
+
+    // The bad frame is gone from the replay, and the first live row takes its place.
+    fourth.push(schemaFrame(["page"]) + replayed("/a") + live("t5", "/live"));
+    await vi.waitFor(() => expect(seen.events.at(-1)?.data).toEqual({ page: "/live" }));
+    expect(seen.errors).toHaveLength(2);
+    fourth.close();
+    await reconnect(f, 5, 30000);
+    expect(headersOf(f.attempts[4])["Last-Event-ID"]).toBe("t5");
     t.disconnect();
   });
 
