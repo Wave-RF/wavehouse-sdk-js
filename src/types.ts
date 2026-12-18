@@ -103,6 +103,11 @@ export interface ClientConfig<_DB extends Database = Database> {
    * job, not the SDK's. Return an empty string to send no `Authorization`
    * header. A rejection throws out of a REST call (it is never retried) and is
    * a retryable `SSE_AUTH_ERROR` on a stream.
+   *
+   * The server ends a stream when its token expires. A stream that has been
+   * live and is refused with `401` on a reconnect waits one backoff and asks
+   * again; a second `401` in a row ends it. So return a token that is still
+   * valid, and one that outlasts a replay, which starts over when cut short.
    */
   auth?: () => Promise<string> | string;
   /** Additional client options. */

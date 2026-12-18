@@ -1185,6 +1185,110 @@ describe("SSETransport reconnect and resumption", () => {
     expect(f.attempts).toHaveLength(1);
   });
 
+  describe("a 401 on a reconnect", () => {
+    const refused = () => new Response(JSON.stringify({ error: "token expired" }), { status: 401 });
+
+    /** A stream whose first connection goes live and drops; `answers` serve the reconnects. */
+    async function droppedAfterLive(
+      answers: Array<() => Response>,
+      opts: { auth?: () => string; headers?: () => Record<string, string> } = {},
+    ) {
+      const f = makeFetch();
+      const first = streamingResponse();
+      f.queue.push(() => first.res, ...answers);
+      const t = new SSETransport({ baseURL: BASE, table: "clicks", fetch: f.impl, ...opts });
+      const seen = collect(t);
+      t.connect();
+      await vi.waitFor(() => expect(seen.statuses).toContain("live"));
+      first.close();
+      // The first backoff is under 1s, and the one after the 401 at least 1s.
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => expect(f.attempts).toHaveLength(2));
+      return { f, t, seen };
+    }
+
+    it("asks the token provider again after a backoff and retries once", async () => {
+      let issued = 0;
+      const second = streamingResponse();
+      const { f, t, seen } = await droppedAfterLive([refused, () => second.res], {
+        auth: () => `token-${++issued}`,
+      });
+      await vi.waitFor(() => expect(seen.errors).toHaveLength(1));
+      expect(seen.errors[0]).toMatchObject({ status: 401, retryable: true });
+      expect(seen.statuses).not.toContain("closed");
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.waitFor(() => expect(f.attempts).toHaveLength(3));
+      expect(headersOf(f.attempts[2]).Authorization).toBe("Bearer token-3");
+      await vi.waitFor(() => expect(seen.statuses.filter((x) => x === "live")).toHaveLength(2));
+      t.disconnect();
+    });
+
+    it("ends the stream on a second 401 in a row", async () => {
+      const { f, seen } = await droppedAfterLive([refused, refused], { auth: () => "stale" });
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.waitFor(() => expect(seen.statuses).toContain("closed"));
+      expect(seen.errors.map((e) => [e.status, e.retryable])).toEqual([
+        [401, true],
+        [401, false],
+      ]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.attempts).toHaveLength(3);
+    });
+
+    it("gives every live period its own retry", async () => {
+      const second = streamingResponse();
+      const { f, t, seen } = await droppedAfterLive([refused, () => second.res, refused], {
+        auth: () => "token",
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.waitFor(() => expect(seen.statuses.filter((x) => x === "live")).toHaveLength(2));
+      second.close();
+      await vi.advanceTimersByTimeAsync(4000);
+      await vi.waitFor(() => expect(f.attempts).toHaveLength(4));
+      await vi.waitFor(() => expect(seen.errors).toHaveLength(2));
+      expect(seen.errors[1]).toMatchObject({ status: 401, retryable: true });
+      expect(seen.statuses).not.toContain("closed");
+      t.disconnect();
+    });
+
+    it("asks a headers function again too", async () => {
+      const second = streamingResponse();
+      const { f, t } = await droppedAfterLive([refused, () => second.res], {
+        headers: () => ({ Authorization: "Bearer from-headers" }),
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.waitFor(() => expect(f.attempts).toHaveLength(3));
+      t.disconnect();
+    });
+
+    it("ends at once with no credential to ask for again", async () => {
+      const { f, seen } = await droppedAfterLive([refused]);
+      await vi.waitFor(() => expect(seen.statuses).toContain("closed"));
+      expect(seen.errors).toHaveLength(1);
+      expect(seen.errors[0]).toMatchObject({ status: 401, retryable: false });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.attempts).toHaveLength(2);
+    });
+
+    it("ends at once on the first connect, which was never live", async () => {
+      const f = makeFetch();
+      f.queue.push(refused);
+      const t = new SSETransport({
+        baseURL: BASE,
+        table: "clicks",
+        fetch: f.impl,
+        auth: () => "x",
+      });
+      const seen = collect(t);
+      t.connect();
+      await vi.waitFor(() => expect(seen.statuses).toContain("closed"));
+      expect(seen.errors[0]).toMatchObject({ status: 401, retryable: false });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.attempts).toHaveLength(1);
+    });
+  });
+
   it("retries a 503", async () => {
     const f = makeFetch();
     f.queue.push(() => new Response("{}", { status: 503 }));

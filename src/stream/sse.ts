@@ -162,6 +162,14 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
    * the backoff are replayed rather than skipped at the live head.
    */
   private _resumeSince: string | null = null;
+  /** A connection of this stream has gone live, so its credential was good once. */
+  private _wasLive = false;
+  /**
+   * A reconnect was refused with 401 after the stream had been live, and is
+   * being tried once more with a credential asked for again. Cleared when a
+   * connection goes live.
+   */
+  private _reauth = false;
   /** Reconnect floor most recently requested by the server via `retry:`. */
   private _retryFloorMs = 0;
   /** Cuts a reconnect gap short when set — see `_sleep`. */
@@ -426,17 +434,23 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
       ) {
         error.retryable = true;
       }
+      // The server ends a stream as its token expires and refuses a reconnect
+      // that still carries it. A provider that handed back its cached token
+      // right at the expiry would have a fresh one a moment later, so it is
+      // asked once more after a backoff; a second 401 in a row ends the stream.
+      // A fixed credential would only be refused again.
+      if (res.status === 401 && this._wasLive && !this._reauth && this._renewable()) {
+        this._reauth = true;
+        error.retryable = true;
+      }
       this._emitError(error);
-      // 4xx is terminal: whatever rejected this usually won't be talked round
-      // by repeating the request, and native EventSource likewise stops on
-      // non-200. Note WaveHouse doesn't reject here *for authentication* — the
-      // endpoint is ungated and answers a bad token with a reduced view, which
-      // is why `auth` is re-read per attempt (#239 tracks enforcing expiry). The
-      // 4xx it raises itself is
-      // a 400 for a missing or empty `table` (internal/api/stream.go). Any
-      // other 404/405 means the request missed the route entirely (router.go's
-      // chi handlers), and anything else comes from something in front — a
-      // gateway, or a proxy.
+      // Any other 4xx is terminal: whatever rejected this usually won't be
+      // talked round by repeating the request, and native EventSource likewise
+      // stops on non-200. The 4xx WaveHouse raises itself are a 400 for a
+      // missing or empty `table` and a 401 for an invalid or expired token
+      // (internal/api/stream.go). Any other 404/405 means the request missed
+      // the route entirely (router.go's chi handlers), and anything else comes
+      // from something in front — a gateway, or a proxy.
       const retry = error.retryable;
       return {
         liveMs: 0,
@@ -490,6 +504,8 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
       this._resumeSince = new Date(Number.isNaN(date) ? Date.now() - 5000 : date).toISOString();
     }
 
+    this._wasLive = true;
+    this._reauth = false;
     this._emitStatus("live");
     const openedAt = Date.now();
     const overflowed = await this._pump(body); // true: overflow or protocol error
@@ -527,9 +543,9 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
   private async _init(signal: AbortSignal): Promise<RequestInit> {
     const base: Record<string, string> = { Accept: "text/event-stream" };
 
-    // Resolved per attempt, not once per stream: a stream outlives its token,
-    // and a reconnect replaying an expired JWT authenticates as no one — which
-    // this endpoint answers with a silently reduced view, not an error.
+    // Resolved per attempt, not once per stream: a stream outlives its token.
+    // The server ends it when the token expires, and answers a reconnect that
+    // replays the expired one with 401.
     if (this._opts.auth) {
       const token = await this._opts.auth();
       if (token) {
@@ -735,6 +751,11 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
         // Already torn down — nothing left to release.
       });
     }
+  }
+
+  /** Whether there is a credential to ask for again: a token provider or a headers function. */
+  private _renewable(): boolean {
+    return typeof this._opts.auth === "function" || typeof this._opts.headers === "function";
   }
 
   /** The point a reconnect resumes from: the last event id, else `since`. */
