@@ -106,8 +106,9 @@ export interface ClientConfig<_DB extends Database = Database> {
    *
    * The server ends a stream when its token expires. A stream that has been
    * live and is refused with `401` on a reconnect waits one backoff and asks
-   * again; a second `401` in a row ends it. So return a token that is still
-   * valid, and one that outlasts a replay, which starts over when cut short.
+   * again; a second `401` before the stream is live again ends it. So return a
+   * token that is still valid, and one that outlasts a replay, which starts over
+   * when cut short.
    */
   auth?: () => Promise<string> | string;
   /** Additional client options. */

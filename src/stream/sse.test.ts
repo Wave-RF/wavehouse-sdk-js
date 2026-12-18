@@ -1331,7 +1331,7 @@ describe("SSETransport reconnect and resumption", () => {
       t.disconnect();
     });
 
-    it("ends the stream on a second 401 in a row", async () => {
+    it("ends the stream on a second 401 before it is live again", async () => {
       const { f, seen } = await droppedAfterLive([refused, refused], { auth: () => "stale" });
       await vi.advanceTimersByTimeAsync(2000);
       await vi.waitFor(() => expect(seen.statuses).toContain("closed"));
@@ -1341,6 +1341,22 @@ describe("SSETransport reconnect and resumption", () => {
       ]);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(f.attempts).toHaveLength(3);
+    });
+
+    it("does not earn another retry from a failure that is not a live connection", async () => {
+      const unavailable = () => new Response("{}", { status: 503 });
+      const { f, seen } = await droppedAfterLive([refused, unavailable, refused], {
+        auth: () => "stale",
+      });
+      await vi.advanceTimersByTimeAsync(6000);
+      await vi.waitFor(() => expect(seen.statuses).toContain("closed"));
+      expect(seen.errors.map((e) => [e.status, e.retryable])).toEqual([
+        [401, true],
+        [503, true],
+        [401, false],
+      ]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.attempts).toHaveLength(4);
     });
 
     it("gives every live period its own retry", async () => {

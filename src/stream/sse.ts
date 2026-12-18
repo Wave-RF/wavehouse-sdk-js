@@ -166,8 +166,8 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
   private _wasLive = false;
   /**
    * A reconnect was refused with 401 after the stream had been live, and is
-   * being tried once more with a credential asked for again. Cleared when a
-   * connection goes live.
+   * being tried once more with a credential asked for again. Cleared only when
+   * a connection goes live: no other failure in between earns another try.
    */
   private _reauth = false;
   /** Reconnect floor most recently requested by the server via `retry:`. */
@@ -444,8 +444,8 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
       // The server ends a stream as its token expires and refuses a reconnect
       // that still carries it. A provider that handed back its cached token
       // right at the expiry would have a fresh one a moment later, so it is
-      // asked once more after a backoff; a second 401 in a row ends the stream.
-      // A fixed credential would only be refused again.
+      // asked once more after a backoff; a second 401 before the stream is live
+      // again ends it. A fixed credential would only be refused again.
       if (res.status === 401 && this._wasLive && !this._reauth && this._renewable()) {
         this._reauth = true;
         error.retryable = true;
