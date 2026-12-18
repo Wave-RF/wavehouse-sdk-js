@@ -73,7 +73,13 @@ describe("insert", () => {
       .from("e2e_events")
       .insert([eventRow(name, 1), eventRow(name, 2), eventRow(name, 3)]);
     expect(res.error).toBeNull();
-    expect(res.data).toEqual({ ok: true, total: 3, succeeded: 3, failed: 0 });
+    expect(res.data).toEqual({
+      ok: true,
+      total: 3,
+      succeeded: 3,
+      failed: 0,
+      results: [1, 2, 3].map((index) => ({ index, ok: true })),
+    });
 
     const rows = await rowsNamed(name, 3);
     expect(rows.map((r) => r.value)).toEqual([1, 2, 3]);
