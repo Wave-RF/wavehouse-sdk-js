@@ -314,15 +314,21 @@ describe("stream", () => {
     // frame that is an id line alone, which it sends once the replay is whole.
     const requests: Array<{ url: URL; headers: Headers }> = [];
     let resumeId: string | undefined;
+    // What the first connection delivered: its replay can send a row twice, when
+    // the row was being recorded as written as the replay ran.
+    let beforeReconnect = 0;
+    const events: StreamEvent[] = [];
     const token = inject("adminToken");
     const dropping = createClient({
       baseURL: inject("serverUrl"),
       auth: () => token,
       options: {
         fetch: async (url, init) => {
+          const delivered = events.length;
           const res = await fetch(url, init);
           if (!url.includes("/v1/stream")) return res;
           requests.push({ url: new URL(url), headers: new Headers(init?.headers) });
+          if (requests.length === 2) beforeReconnect = delivered;
           if (requests.length > 1 || !res.body) return res;
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
@@ -351,11 +357,11 @@ describe("stream", () => {
       .selectAll()
       .where("name", "=", name)
       .stream({ since });
-    const events: StreamEvent[] = [];
     stream.subscribe({ next: (e) => events.push(e) });
     try {
       await eventually(async () => expect(requests).toHaveLength(2));
       expect(requests[0].url.searchParams.get("since")).toBe(since);
+      expect(beforeReconnect).toBeGreaterThan(0);
       expect(resumeId).toBeTruthy();
       expect(requests[1].headers.get("last-event-id")).toBe(resumeId);
       expect(requests[1].url.searchParams.get("since")).toBeNull();
@@ -363,9 +369,9 @@ describe("stream", () => {
       await eventually(async () => expect(stream.status).toBe("live"));
       const res = await wh.from("e2e_events").insert(eventRow(name, 2));
       expect(res.error).toBeNull();
-      // The first row once: the reconnect resumed past the replay that sent it.
+      // Only the second row: the reconnect resumed past the replay that sent the first.
       await eventually(async () =>
-        expect(events.map((e) => (e.data as Row).value).sort()).toEqual([1, 2]),
+        expect(events.slice(beforeReconnect).map((e) => (e.data as Row).value)).toEqual([2]),
       );
     } finally {
       stream.close();
