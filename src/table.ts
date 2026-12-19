@@ -34,7 +34,6 @@ interface BatchIngestResponse {
   total: number;
   succeeded: number;
   failed: number;
-  duplicates: number;
   results?: InsertRecordResult[];
 }
 
@@ -116,13 +115,13 @@ export class TableRef<Row = Record<string, unknown>> {
     if (Array.isArray(data)) {
       if (data.length === 0) {
         // Nothing to send — succeed without a round trip.
-        return ok({ ok: true, total: 0, succeeded: 0, failed: 0, duplicates: 0, results: [] });
+        return ok({ ok: true, total: 0, succeeded: 0, failed: 0, results: [] });
       }
       const ndjson = data.map((row) => JSON.stringify(row)).join("\n");
       return this._sendNDJSON(ndjson, opts);
     }
 
-    const { data: res, error } = await request<{ ok?: boolean; duplicate?: boolean }>(this._ctx, {
+    const { data: res, error } = await request<{ ok?: boolean }>(this._ctx, {
       method: "POST",
       path: `/v1/ingest?table=${encodeURIComponent(this._table)}`,
       body: data,
@@ -133,9 +132,7 @@ export class TableRef<Row = Record<string, unknown>> {
     });
 
     if (error) return err(error);
-    const result: InsertResult = { ok: res?.ok ?? true };
-    if (res?.duplicate != null) result.duplicate = res.duplicate;
-    return ok(result);
+    return ok({ ok: res?.ok ?? true });
   }
 
   /**
@@ -174,15 +171,20 @@ export class TableRef<Row = Record<string, unknown>> {
     // A 200 with no/empty body (e.g. a record-stripping intermediary) must not
     // throw — mirror the single-object path's optimistic `?? true` and fall back
     // to a zeroed summary so the "never throws" Result contract holds.
-    const r = data ?? { total: 0, succeeded: 0, failed: 0, duplicates: 0 };
+    const r = data ?? { total: 0, succeeded: 0, failed: 0 };
     const result: InsertResult = {
       ok: r.failed === 0,
       total: r.total,
       succeeded: r.succeeded,
       failed: r.failed,
-      duplicates: r.duplicates,
     };
-    if (r.results && r.results.length > 0) result.results = r.results;
+    // Rebuilt rather than passed on: an older server marks an accepted record
+    // `{index, duplicate: true}`, with neither `ok` nor `error`.
+    if (r.results && r.results.length > 0) {
+      result.results = r.results.map(({ index, error }) =>
+        typeof error === "string" ? { index, error } : { index, ok: true },
+      );
+    }
     return ok(result);
   }
 

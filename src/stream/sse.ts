@@ -10,6 +10,7 @@ import type {
 } from "../types.js";
 import { resolveURL } from "../url.js";
 import type { StreamTransport } from "./controller.js";
+import { IdOnlyFrames } from "./id-only.js";
 
 export interface SSEOptions {
   baseURL: string;
@@ -144,7 +145,10 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
   private _started = false;
   private _counted = false;
   /**
-   * Most recent non-empty event id, sent as `Last-Event-ID` on reconnect.
+   * Most recent non-empty event id, sent as `Last-Event-ID` on reconnect: a
+   * delivered event's, or the resume point the server sends in a frame of its
+   * own (an `id:` line with no data) as a stream opens and after a replay.
+   * A replayed event carries no id, so a replay never moves it.
    *
    * Deliberately ignores empty ids. The server emits a blank `id:` line for
    * passthrough payloads, and per the SSE spec an empty `id` field *clears* the
@@ -158,6 +162,14 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
    * the backoff are replayed rather than skipped at the live head.
    */
   private _resumeSince: string | null = null;
+  /** A connection of this stream has gone live, so its credential was good once. */
+  private _wasLive = false;
+  /**
+   * A reconnect was refused with 401 after the stream had been live, and is
+   * being tried once more with a credential asked for again. Cleared only when
+   * a connection goes live: no other failure in between earns another try.
+   */
+  private _reauth = false;
   /** Reconnect floor most recently requested by the server via `retry:`. */
   private _retryFloorMs = 0;
   /** Cuts a reconnect gap short when set — see `_sleep`. */
@@ -174,13 +186,27 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
    */
   private _columns: string[] | null = null;
   /**
-   * The frame that last broke a connection, kept so the connection that follows
-   * can tell a transient failure from a persistent one: the same frame failing
-   * again after a resume from `resumeId` is skipped (see `_pump`). Cleared once
-   * a frame of its kind is delivered or skipped.
+   * The place (kind and position, see `_seq`) of the frame that last broke a
+   * connection, kept so a later connection can tell a transient failure from a
+   * persistent one: a frame failing there again after a resume from the same
+   * point is the same frame, and is skipped (see `_pump`). Cleared once the
+   * frame there reads, or is skipped, or the resume point moves.
    */
-  private _suspect: { kind: "data" | "schema"; id: string; resumeId: string | null } | null = null;
-  /** Frames seen on this connection, per kind; 0 means "the first one after resuming". */
+  private _suspect: string | null = null;
+  /**
+   * Places whose frame was skipped since the resume point last moved. A frame
+   * met at one of them is read as usual, and only if that fails is it skipped,
+   * without another reconnect or report: the replay's order can change between
+   * connections, so the place says where a failure is expected, not that the
+   * frame there is bad. A set, because one slot would forget the first of two
+   * bad frames while it learned the second.
+   */
+  private _bad = new Set<string>();
+  /**
+   * Frames of each kind since the resume point: on this connection, or since
+   * a frame on it moved the point. The frame that moved it counts as the
+   * first, because the server replays from the point inclusively.
+   */
   private _seq = { data: 0, schema: 0 };
   /** A schema frame was skipped on this connection, so its rows cannot be read. */
   private _schemaSkipped = false;
@@ -417,17 +443,23 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
       ) {
         error.retryable = true;
       }
+      // The server ends a stream as its token expires and refuses a reconnect
+      // that still carries it. A provider that handed back its cached token
+      // right at the expiry would have a fresh one a moment later, so it is
+      // asked once more after a backoff; a second 401 before the stream is live
+      // again ends it. A fixed credential would only be refused again.
+      if (res.status === 401 && this._wasLive && !this._reauth && this._renewable()) {
+        this._reauth = true;
+        error.retryable = true;
+      }
       this._emitError(error);
-      // 4xx is terminal: whatever rejected this usually won't be talked round
-      // by repeating the request, and native EventSource likewise stops on
-      // non-200. Note WaveHouse doesn't reject here *for authentication* — the
-      // endpoint is ungated and answers a bad token with a reduced view, which
-      // is why `auth` is re-read per attempt (#239 tracks enforcing expiry). The
-      // 4xx it raises itself is
-      // a 400 for a missing or empty `table` (internal/api/stream.go). Any
-      // other 404/405 means the request missed the route entirely (router.go's
-      // chi handlers), and anything else comes from something in front — a
-      // gateway, or a proxy.
+      // Any other 4xx is terminal: whatever rejected this usually won't be
+      // talked round by repeating the request, and native EventSource likewise
+      // stops on non-200. The 4xx WaveHouse raises itself are a 400 for a
+      // missing or empty `table` and a 401 for an invalid or expired token
+      // (internal/api/stream.go). Any other 404/405 means the request missed
+      // the route entirely (router.go's chi handlers), and anything else comes
+      // from something in front — a gateway, or a proxy.
       const retry = error.retryable;
       return {
         liveMs: 0,
@@ -481,6 +513,8 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
       this._resumeSince = new Date(Number.isNaN(date) ? Date.now() - 5000 : date).toISOString();
     }
 
+    this._wasLive = true;
+    this._reauth = false;
     this._emitStatus("live");
     const openedAt = Date.now();
     const overflowed = await this._pump(body); // true: overflow or protocol error
@@ -518,9 +552,9 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
   private async _init(signal: AbortSignal): Promise<RequestInit> {
     const base: Record<string, string> = { Accept: "text/event-stream" };
 
-    // Resolved per attempt, not once per stream: a stream outlives its token,
-    // and a reconnect replaying an expired JWT authenticates as no one — which
-    // this endpoint answers with a silently reduced view, not an error.
+    // Resolved per attempt, not once per stream: a stream outlives its token.
+    // The server ends it when the token expires, and answers a reconnect that
+    // replays the expired one with 401.
     if (this._opts.auth) {
       const token = await this._opts.auth();
       if (token) {
@@ -618,13 +652,18 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
     const parser = createParser({
       onEvent: (msg) => {
         if (broken) return;
+        // An empty data line delivers nothing either; its id is a resume point.
         if (!msg.data) {
-          if (msg.id) this._lastEventId = msg.id;
+          if (msg.id) this._moveTo(msg.id);
           return;
         }
         const kind = msg.event === "schema" ? "schema" : "data";
         const id = msg.id ?? "";
-        const seq = this._seq[kind]++;
+        // Where the frame sits after the point this connection resumed from: a
+        // replayed frame has no id, so its position is how a later connection
+        // recognises it, as long as the replay keeps its order.
+        const place = `${kind}:${this._seq[kind]++}`;
+        const same = this._suspect === place;
         // The server announces the column list before the rows that use it,
         // and again whenever it changes mid-stream.
         const problem =
@@ -634,35 +673,40 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
               ? "The column announcement for these rows was skipped"
               : this._dispatch(msg.data);
         if (problem === undefined) {
+          if (same) this._suspect = null;
+          if (kind === "schema") this._schemaSkipped = false;
           // Only after delivery: a frame that was refused must not move the
           // resume point past itself, or the reconnect would skip it.
-          if (id) this._lastEventId = id;
-          if (this._suspect?.kind === kind) this._suspect = null;
-          if (kind === "schema") this._schemaSkipped = false;
+          this._moveTo(id, kind);
+          return;
+        }
+        // A place that was skipped before is read like any other, since the
+        // replay's order can change between connections and a good frame may now
+        // sit there; only when it fails too is it skipped, without a reconnect or
+        // a second report.
+        if (this._bad.has(place)) {
+          if (kind === "schema") this._schemaSkipped = true;
+          this._skipTo(id, kind);
           return;
         }
         // The same frame failing again after a resume from where it first
         // failed is the frame, not the connection: skip it, say so once, and
-        // carry on from past it. Either its id matches, or it is the first
-        // frame of its kind on a connection resumed from the same point.
-        const s = this._suspect;
-        const again =
-          s?.kind === kind &&
-          ((id !== "" && id === s.id) || (seq === 0 && s.resumeId === this._lastEventId));
-        if (again || this._schemaSkipped) {
-          this._suspect = null;
+        // carry on from past it.
+        if (same || this._schemaSkipped) {
+          if (same) this._suspect = null;
           if (kind === "schema") this._schemaSkipped = true;
-          if (id) this._lastEventId = id;
+          this._bad.add(place);
           this._emitError({
             status: 0,
             code: "SSE_FRAME_DROPPED",
             message: `Skipped a ${kind} frame${id ? ` (id ${id})` : ""}: ${problem}`,
             retryable: false,
           });
+          this._skipTo(id, kind);
           return;
         }
         broken = true;
-        this._suspect = { kind, id, resumeId: this._lastEventId };
+        this._suspect = place;
         this._emitError({
           status: 0,
           code: "SSE_PROTOCOL_ERROR",
@@ -687,12 +731,24 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
 
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    const idOnly = new IdOnlyFrames();
 
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) return false;
-        parser.feed(decoder.decode(value, { stream: true }));
+        const text = decoder.decode(value, { stream: true });
+        // The parser drops a frame with an id and no data, so it is fed up to
+        // the end of each one and the id taken there, after the events before
+        // it and before the ones after it.
+        let fed = 0;
+        for (const { id, end } of idOnly.scan(text)) {
+          parser.feed(text.slice(fed, end));
+          fed = end;
+          if (overflowed || broken) return true;
+          this._moveTo(id);
+        }
+        if (fed < text.length) parser.feed(text.slice(fed));
         // End the connection on the overflow we just reported, instead of
         // feeding a terminated parser and re-reporting it as a read failure.
         // A protocol error ends it too, to be reopened from the last delivered id.
@@ -712,6 +768,35 @@ export class SSETransport<T = Record<string, unknown>> implements StreamTranspor
         // Already torn down — nothing left to release.
       });
     }
+  }
+
+  /** Whether there is a credential to ask for again: a token provider or a headers function. */
+  private _renewable(): boolean {
+    return typeof this._opts.auth === "function" || typeof this._opts.headers === "function";
+  }
+
+  /**
+   * Move the resume point to `id`, and count positions from it, forgetting the
+   * places learned under the old point. A frame of `kind` that moved it counts
+   * as the first: a reconnect is sent it again. Reports whether it moved.
+   */
+  private _moveTo(id: string, kind?: "data" | "schema"): boolean {
+    if (!id || id === this._lastEventId) return false;
+    this._lastEventId = id;
+    this._seq = { data: 0, schema: 0 };
+    if (kind) this._seq[kind] = 1;
+    this._suspect = null;
+    this._bad.clear();
+    return true;
+  }
+
+  /**
+   * Move past a skipped frame of `kind`. When its own id moves the point, the
+   * replay from there sends it again first, without the id, so it is known bad
+   * at the first place of its kind.
+   */
+  private _skipTo(id: string, kind: "data" | "schema"): void {
+    if (this._moveTo(id, kind)) this._bad.add(`${kind}:0`);
   }
 
   /**

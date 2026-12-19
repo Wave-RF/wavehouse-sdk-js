@@ -103,6 +103,12 @@ export interface ClientConfig<_DB extends Database = Database> {
    * job, not the SDK's. Return an empty string to send no `Authorization`
    * header. A rejection throws out of a REST call (it is never retried) and is
    * a retryable `SSE_AUTH_ERROR` on a stream.
+   *
+   * The server ends a stream when its token expires. A stream that has been
+   * live and is refused with `401` on a reconnect waits one backoff and asks
+   * again; a second `401` before the stream is live again ends it. So return a
+   * token that is still valid, and one that outlasts a replay, which starts over
+   * when cut short.
    */
   auth?: () => Promise<string> | string;
   /** Additional client options. */
@@ -374,33 +380,31 @@ export type Schemas = Record<string, TableSchema>;
 /**
  * A per-record outcome from a batch (array / NDJSON) insert. Mirrors the
  * single-object response shape plus the record's position. Exactly one of
- * `ok` / `duplicate` / `error` is set.
+ * `ok` / `error` is set.
  */
 export interface InsertRecordResult {
   /** 1-based index of the record within the submitted batch. */
   index: number;
-  /** Set when the record was validated and published. */
+  /**
+   * Set when the record was validated and accepted onto the queue. With the
+   * server's dedupe on, a record whose id was already seen is accepted too and
+   * dropped later: the server checks ids after it answers.
+   */
   ok?: boolean;
-  /** Set when dedup skipped the record. */
-  duplicate?: boolean;
-  /** Set (with `ok`/`duplicate` absent) when the record was rejected. */
+  /** Set (with `ok` absent) when the record was rejected. */
   error?: string;
 }
 
 export interface InsertResult {
   /** True for a fully successful insert: a single row, or a batch with no rejected records (`failed === 0`). */
   ok: boolean;
-  /** Single insert only: set when dedup skipped the row. */
-  duplicate?: boolean;
   /** Batch insert (array / NDJSON): number of records submitted. */
   total?: number;
-  /** Batch insert: records validated and published. */
+  /** Batch insert: records validated and accepted, a repeated dedupe id included (an older server counts those apart from `succeeded`). */
   succeeded?: number;
   /** Batch insert: records rejected — see `results`. */
   failed?: number;
-  /** Batch insert: records skipped by dedup. */
-  duplicates?: number;
-  /** Batch insert: per-record outcomes, each `{index, ok|duplicate|error}` (may be truncated for very large batches; the counts stay authoritative). */
+  /** Batch insert: per-record outcomes, each `{index, ok|error}` (may be truncated for very large batches; the counts stay authoritative). */
   results?: InsertRecordResult[];
 }
 
