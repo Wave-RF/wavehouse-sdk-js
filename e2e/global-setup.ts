@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -9,14 +8,13 @@ import {
   Wait,
 } from "testcontainers";
 import type { TestProject } from "vitest/node";
+import { mintToken } from "./token.js";
 
 // The server's own test pin. A server that validates ingest with ClickHouse's parser
 // (Wave-RF/WaveHouse#882) needs a line chtypes publishes, which 26.6 is not.
 const CLICKHOUSE_IMAGE = "clickhouse/clickhouse-server:26.8.34.13";
 // The rolling tag of the server's main branch: the SDK follows the server's current protocol.
 const DEFAULT_SERVER_IMAGE = "ghcr.io/wave-rf/wavehouse:dev";
-// Matches auth.jwt_secret in testdata/settings/config.json.
-const JWT_SECRET = "sdk-e2e-secret";
 const SETTINGS = ["config.json", "roles.json", "policies.json", "pipes.json"];
 
 declare module "vitest" {
@@ -29,18 +27,6 @@ declare module "vitest" {
      */
     clickhouseRows: boolean;
   }
-}
-
-/** Signs an HS256 JWT with the stack's secret, carrying role in the configured claim. */
-function mintToken(role: string, ttlSeconds: number): string {
-  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
-  const signing = `${enc({ alg: "HS256", typ: "JWT" })}.${enc({
-    sub: "sdk-e2e",
-    role,
-    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
-  })}`;
-  const sig = createHmac("sha256", JWT_SECRET).update(signing).digest("base64url");
-  return `${signing}.${sig}`;
 }
 
 async function startStack(): Promise<{ url: string; stop: () => Promise<void> }> {

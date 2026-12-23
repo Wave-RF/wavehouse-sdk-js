@@ -9,8 +9,8 @@ export default defineConfig({
       provider: "v8",
       reportsDirectory: "./coverage",
       reporter: ["text-summary", "html", "json-summary"],
-      // Two points under the measured 89.2% (statements); raise it when coverage rises, never lower it to land a change.
-      thresholds: { statements: 87 },
+      // Two points under the measured 90.1% (statements); raise it when coverage rises, never lower it to land a change.
+      thresholds: { statements: 88 },
       include: ["src/**/*.ts"],
       exclude: ["src/**/*.test.ts"],
     },

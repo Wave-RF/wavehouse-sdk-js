@@ -9,6 +9,27 @@
 - `liveQuery` treats a buffered event that falls within the boundary row's own sub-second precision as covered by the backfill: an event stamped `….123456789Z` against a `DateTime64(3)` row at `….123Z` is no longer delivered twice.
 - Doc comments: a refused ingest body is a whole-request `400` with `error.code` `clickhouse.rejected` and ClickHouse's `exception_code` in `error.details`; `wh.sql()` takes one statement per call.
 
+## [0.4.0] - 2026-12-19
+
+### Breaking
+
+- Removed `duplicate` from `InsertResult` and `InsertRecordResult`, and `duplicates` from `InsertResult`. WaveHouse now checks dedupe ids after it answers an insert (Wave-RF/WaveHouse#968), so it no longer reports duplicates: a repeated id is accepted with `ok: true`, counts under `succeeded`, and is dropped before it is written. A caller that branched on `duplicate` should treat the repeat as accepted. Fixes #71.
+
+### Changed
+
+- A stream takes the server's resume point: the id of a frame that has an `id:` line and no data, which WaveHouse sends as a stream opens with no point of its own and after a replay it sent whole (Wave-RF/WaveHouse#1011). The frame delivers no event, and the next reconnect sends its id as `Last-Event-ID`, so a stream that has delivered no live event since a replay is no longer sent that replay again. `eventsource-parser` 3 drops a frame without data, so the transport finds where frames end alongside it and feeds it one stretch at a time, which keeps the id in its place among the events; the dependency is unchanged. Part of #67.
+- A frame that can't be read is recognized when it fails again by its place, which is its kind and its position after the resume point, not by its id, since a replayed frame has none. The position counts the frames of its kind since the point the connection resumed from, the frame that moved the point counting first, as the server replays from the point inclusively. The first failure at a place reconnects, since the frame may have been damaged on the wire. A second failure there skips the frame and reports it once (`SSE_FRAME_DROPPED`), and the stream remembers the place: a frame that arrives there on a later connection from the same point is read as usual, since the replay's order can change and a good frame may now sit there, and only if that fails too is it skipped, with no reconnect and no second report. A drop is reported once per place, not once per frame. The places are forgotten when the resume point moves; a skipped frame whose own id moves it is remembered at the first place of its kind, where the replay from that id sends it again. An unreadable frame deep in a replay used to reconnect the stream each time the replay reached it; now a place costs one reconnect, however many times a replay reaches it. A drop message names a frame's id only when it has one. Fixes #67.
+- A stream that has been live and is refused with `401` on a reconnect waits one backoff, asks `auth` (or an `options.headers` function) again, and retries once; that `401` reaches the `error` callback as retryable. A second `401` before the stream is live again ends it as before, whatever failed in between, as does a `401` on the first connect or on a stream with no provider to ask again. WaveHouse now ends a stream when its token expires and refuses a reconnect that carries the expired token (Wave-RF/WaveHouse#1030), so a provider that returns its cached token right at the expiry no longer loses the stream. Fixes #73.
+
+### Fixed
+
+- A batch insert's `results` always come out as `{index, ok: true}` or `{index, error}`. An older WaveHouse marks an accepted repeat `{index, duplicate: true}`, with neither; that record is now reported `ok`, and the old field is not passed on.
+
+### Internal
+
+- The live tests' server settings carry `auth.audience` and `auth.issuer`, which WaveHouse now requires (Wave-RF/WaveHouse#1029); empty skips both checks. Fixes #72.
+- New live tests: a repeated dedupe id is accepted and written once; a stream resumes from the server's resume point after a replay; and a stream whose token expires asks for a token once more when the reconnect is refused.
+
 ## [0.3.0] - 2026-11-17
 
 ### Added
